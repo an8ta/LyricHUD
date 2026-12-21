@@ -1,0 +1,27 @@
+# 编译产物
+dist/*.exe
+dist/*.pdb
+
+# 本地临时/调试
+*.user
+*.suo
+.vs/
+bin/
+obj/
+*.log
+nowplaying.txt
+state.txt
+
+dist/*.TMP
+*.TMP
+
+# 调试遗留
+zz_test.txt
+test.txt
+# 发布包：自己打 zip 发，不进仓库
+*.zip
+
+# 老版本遗留的可执行文件（新仓库里不会有，保险起见）
+dist/GamepadLyrics.exe
+
+# 便携模式下的本地配置.ndist/data/
