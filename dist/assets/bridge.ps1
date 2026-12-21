@@ -69,6 +69,89 @@ function Await($WinRtTask, $ResultType) {
   return $nt.Result
 }
 
+# ---------------- 网页播放器兜底（读浏览器页面文字） ----------------
+# 有些网页播放器（例如 QQ 音乐网页版）不往 Windows 媒体会话登记，系统里查不到。
+# 这时退一步：直接从浏览器窗口的无障碍树里把"歌名 - 歌手"和播放时间读出来。
+$webEnabled = $true
+try {
+  if (Test-Path -LiteralPath $cfg) {
+    foreach ($line in (Get-Content -LiteralPath $cfg -Encoding ASCII)) {
+      if ($line -match '^\s*webfallback\s*=\s*0\s*$') { $webEnabled = $false }
+      if ($line -match '^\s*webfallback\s*=\s*1\s*$') { $webEnabled = $true }
+    }
+  }
+} catch { }
+
+$webHints = @(
+  'QQ音乐', 'qq音乐', 'y.qq.com', '网易云', 'music.163', 'Apple Music', 'music.apple.com',
+  'Spotify', 'open.spotify', 'YouTube Music', 'music.youtube', '酷狗', 'kugou', '咪咕',
+  '汽水音乐', 'bilibili', '哔哩哔哩', 'YouTube'
+)
+$uiaReady = $false
+try {
+  Add-Type -AssemblyName UIAutomationClient
+  Add-Type -AssemblyName UIAutomationTypes
+  $uiaReady = $true
+} catch { Write-Log ('uia 不可用: ' + $_.Exception.Message) }
+
+function Get-WebNow {
+  if (-not $uiaReady) { return $null }
+  try { $root = [System.Windows.Automation.AutomationElement]::RootElement } catch { return $null }
+  if ($null -eq $root) { return $null }
+  $winCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Window)
+  $wins = $null
+  try { $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond) } catch { return $null }
+  if ($null -eq $wins) { return $null }
+  $textCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)
+  foreach ($w in $wins) {
+    $cls = ''
+    try { $cls = [string]$w.Current.ClassName } catch { }
+    if ($cls -notlike 'Chrome_WidgetWin*') { continue }
+    $wname = ''
+    try { $wname = [string]$w.Current.Name } catch { }
+    $hit = $false
+    foreach ($h in $webHints) { if ($wname -like ('*' + $h + '*')) { $hit = $true; break } }
+    if (-not $hit) { continue }
+
+    $cr = New-Object System.Windows.Automation.CacheRequest
+    $cr.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+    $cr.Push()
+    $nodes = $null
+    try { $nodes = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCond) } catch { }
+    $cr.Pop()
+    if ($null -eq $nodes -or $nodes.Count -eq 0) { continue }
+
+    $song = ''
+    $times = New-Object System.Collections.ArrayList
+    $n = 0
+    foreach ($e in $nodes) {
+      $n++
+      if ($n -gt 900) { break }
+      $t = ''
+      try { $t = [string]$e.Cached.Name } catch { }
+      if ($t -eq '') { continue }
+      $t = $t.Trim()
+      if ($t.Length -gt 120) { continue }
+      if ($t -match '^(\d{1,2}):(\d{2})$') {
+        [void]$times.Add(([int]$matches[1]) * 60 + [int]$matches[2])
+      } elseif ($song -eq '' -and $t -match '^(.{1,60}?)\s+-\s+(.{1,40})$') {
+        $song = $t
+      }
+    }
+    if ($song -eq '') { continue }
+    $pos = -1.0; $dur = 0.0
+    if ($times.Count -ge 2) {
+      $a = [double]$times[$times.Count - 2]
+      $b = [double]$times[$times.Count - 1]
+      if ($b -ge $a -and $b -gt 0) { $pos = $a; $dur = $b }
+    }
+    $parts = $song -split '\s+-\s+', 2
+    if ($parts.Count -lt 2) { continue }
+    return @{ title = $parts[0].Trim(); artist = $parts[1].Trim(); pos = $pos; dur = $dur; site = 'browser' }
+  }
+  return $null
+}
+
 # ---------------- 歌词抓取 ----------------
 $UA  = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
 $HDR = @{ 'Referer' = 'https://music.163.com/'; 'User-Agent' = $UA }
@@ -175,6 +258,8 @@ $mgrType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManag
 $mgr = $null; $mgrTry = 0
 
 $curKey = ''; $lrcKey = ''; $lrcPath = ''; $lrcCount = 0
+$webLast = $null; $webSeen = $null; $webNextTry = 0
+$webStill = 0; $webPrevPos = -1.0; $webPrevTitle = ''
 $failUntil = @{}
 $play = $null; $lastTick = $null
 $lastSig = ''; $lastWriteTick = 0
@@ -195,23 +280,55 @@ while ($true) {
     }
 
     $s = $mgr.GetCurrentSession()
-    if ($s -eq $null) { Start-Sleep -Milliseconds 600; continue }
-
     $srcId = ''
-    try { $srcId = [string]$s.SourceAppUserModelId } catch { }
+    $title = ''; $artist = ''; $posS = 0.0; $durS = 0.0; $status = 'Paused'
+    if ($s -ne $null) {
+      try { $srcId = [string]$s.SourceAppUserModelId } catch { }
 
-    $props = Await ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
-    $title = [string]$props.Title
-    $rawArtist = [string]$props.Artist
-    $artist = $rawArtist
-    if ($rawArtist -match ' — ') { $artist = ($rawArtist -split ' — ')[0].Trim() }
+      $props = Await ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+      $title = [string]$props.Title
+      $rawArtist = [string]$props.Artist
+      $artist = $rawArtist
+      if ($rawArtist -match ' — ') { $artist = ($rawArtist -split ' — ')[0].Trim() }
 
-    $tl = $s.GetTimelineProperties()
-    $posS = 0.0; $durS = 0.0
-    try { $posS = $tl.Position.TotalSeconds } catch { }
-    try { $durS = $tl.EndTime.TotalSeconds } catch { }
-    $status = 'Paused'
-    try { $status = [string]$s.GetPlaybackInfo().PlaybackStatus } catch { }
+      $tl = $s.GetTimelineProperties()
+      try { $posS = $tl.Position.TotalSeconds } catch { }
+      try { $durS = $tl.EndTime.TotalSeconds } catch { }
+      try { $status = [string]$s.GetPlaybackInfo().PlaybackStatus } catch { }
+      $webLast = $null; $webSeen = $null
+    } else {
+      # 没有系统媒体会话：试试从网页播放器页面里读
+      if ($webEnabled) {
+        if ((Get-Date).Ticks -gt $webNextTry) {
+          $webNextTry = (Get-Date).AddSeconds(2).Ticks
+          $w = $null
+          try { $w = Get-WebNow } catch { $w = $null }
+          if ($null -ne $w) {
+            # 页面上的时间不往前走 = 暂停了（网页播放器不告诉我们播放状态）
+            if ($w.pos -ge 0) {
+              if ($webPrevPos -ge 0 -and [math]::Abs($w.pos - $webPrevPos) -lt 0.6 -and $w.title -eq $webPrevTitle) {
+                $webStill++
+              } else { $webStill = 0 }
+              $webPrevPos = $w.pos
+              $webPrevTitle = $w.title
+            } else { $webStill = 0 }
+            $webLast = $w
+            $webSeen = Get-Date
+          } elseif ($webLast -ne $null -and ((Get-Date) - $webSeen).TotalSeconds -gt 25) {
+            $webLast = $null; $webSeen = $null; $webStill = 0; $webPrevPos = -1.0
+          }
+        }
+        if ($webLast -ne $null) {
+          $title = [string]$webLast.title
+          $artist = [string]$webLast.artist
+          $durS = [double]$webLast.dur
+          if ([double]$webLast.pos -ge 0) { $posS = [double]$webLast.pos }
+          if ($webStill -ge 2) { $status = 'Paused' } else { $status = 'Playing' }
+          $srcId = 'web:' + [string]$webLast.site
+        }
+      }
+      if ($title -eq '') { Start-Sleep -Milliseconds 600; continue }
+    }
 
     # 位置是整秒截断的：自己维护匀速游标，小步纠偏，避免歌词整体滞后
     $nowTick = [Environment]::TickCount
