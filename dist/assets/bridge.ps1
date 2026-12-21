@@ -94,6 +94,97 @@ try {
   $uiaReady = $true
 } catch { Write-Log ('uia 不可用: ' + $_.Exception.Message) }
 
+# 浏览器到底有没有在出声：按进程读音频会话峰值（网页播放器的进度文字在后台会被冻结，靠它判播放/暂停）
+$peakReady = $false
+try {
+  if (-not ('WebAudio' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+public class WebAudio {
+  [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator { }
+
+  [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IMMDeviceEnumerator {
+    int EnumAudioEndpoints(int f, int m, out IntPtr c);
+    int GetDefaultAudioEndpoint(int f, int r, out IMMDevice d);
+  }
+  [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IMMDevice {
+    int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+    int OpenPropertyStore(int a, out IntPtr ps);
+    int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    int GetState(out int st);
+  }
+  [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionManager2 {
+    int GetAudioSessionControl(ref Guid g, int f, out IntPtr c);
+    int GetSimpleAudioVolume(ref Guid g, int f, out IntPtr v);
+    int GetSessionEnumerator(out IAudioSessionEnumerator e);
+  }
+  [ComImport, Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionEnumerator { int GetCount(out int c); int GetSession(int i, out IAudioSessionControl2 s); }
+  [ComImport, Guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionControl2 {
+    int GetState(out int st);
+    int GetDisplayName([MarshalAs(UnmanagedType.LPWStr)] out string n);
+    int SetDisplayName([MarshalAs(UnmanagedType.LPWStr)] string n, ref Guid g);
+    int GetIconPath([MarshalAs(UnmanagedType.LPWStr)] out string p);
+    int SetIconPath([MarshalAs(UnmanagedType.LPWStr)] string p, ref Guid g);
+    int GetGroupingParam(out Guid g);
+    int SetGroupingParam(ref Guid g, ref Guid ctx);
+    int RegisterAudioSessionNotification(IntPtr n);
+    int UnregisterAudioSessionNotification(IntPtr n);
+    int GetSessionIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    int GetSessionInstanceIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    int GetProcessId(out int pid);
+    int IsSystemSoundsSession();
+  }
+  [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioMeterInformation { int GetPeakValue(out float v); }
+
+  static bool IsBrowser(string n) {
+    if (n == null) return false;
+    n = n.ToLower();
+    return n == "msedge" || n == "chrome" || n == "firefox" || n == "brave" || n == "opera" || n == "vivaldi" || n == "iexplore";
+  }
+
+  public static float BrowserPeak() {
+    float best = 0f;
+    try {
+      var en = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+      IMMDevice dev;
+      if (en.GetDefaultAudioEndpoint(0, 0, out dev) != 0) return 0f;
+      object o;
+      Guid iid = typeof(IAudioSessionManager2).GUID;
+      if (dev.Activate(ref iid, 1, IntPtr.Zero, out o) != 0) return 0f;
+      IAudioSessionEnumerator se;
+      if (((IAudioSessionManager2)o).GetSessionEnumerator(out se) != 0) return 0f;
+      int n; se.GetCount(out n);
+      for (int i = 0; i < n; i++) {
+        IAudioSessionControl2 c;
+        if (se.GetSession(i, out c) != 0 || c == null) continue;
+        int pid; c.GetProcessId(out pid);
+        string nm = "";
+        try { nm = Process.GetProcessById(pid).ProcessName; } catch { continue; }
+        if (!IsBrowser(nm)) continue;
+        int st; c.GetState(out st);
+        if (st != 1) continue;
+        var am = (IAudioMeterInformation)c;
+        float pv; am.GetPeakValue(out pv);
+        if (pv > best) best = pv;
+      }
+    } catch { }
+    return best;
+  }
+}
+'@ -ErrorAction Stop
+  }
+  $peakReady = $true
+} catch { Write-Log ('音频会话不可用: ' + $_.Exception.Message) }
+
 function Get-WebNow {
   if (-not $uiaReady) { return $null }
   try { $root = [System.Windows.Automation.AutomationElement]::RootElement } catch { return $null }
@@ -112,6 +203,13 @@ function Get-WebNow {
     $hit = $false
     foreach ($h in $webHints) { if ($wname -like ('*' + $h + '*')) { $hit = $true; break } }
     if (-not $hit) { continue }
+
+    # 窗口最小化 / 被完全藏起来时，页面里的进度文字会被浏览器冻结（读到的是老值）
+    $min = $false
+    try {
+      $wp = $w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+      $min = ($wp.Current.WindowVisualState -eq [System.Windows.Automation.WindowVisualState]::Minimized)
+    } catch { $min = $false }
 
     $cr = New-Object System.Windows.Automation.CacheRequest
     $cr.Add([System.Windows.Automation.AutomationElement]::NameProperty)
@@ -147,7 +245,7 @@ function Get-WebNow {
     }
     $parts = $song -split '\s+-\s+', 2
     if ($parts.Count -lt 2) { continue }
-    return @{ title = $parts[0].Trim(); artist = $parts[1].Trim(); pos = $pos; dur = $dur; site = 'browser' }
+    return @{ title = $parts[0].Trim(); artist = $parts[1].Trim(); pos = $pos; dur = $dur; site = 'browser'; min = $min }
   }
   return $null
 }
@@ -259,7 +357,8 @@ $mgr = $null; $mgrTry = 0
 
 $curKey = ''; $lrcKey = ''; $lrcPath = ''; $lrcCount = 0
 $webLast = $null; $webSeen = $null; $webNextTry = 0
-$webStill = 0; $webPrevPos = -1.0; $webPrevTitle = ''
+$webPlaying = $false; $webPeak = 0.0; $webCur = 0.0; $webTick = 0
+$webPageMark = ''; $webPageTitle = ''
 $failUntil = @{}
 $play = $null; $lastTick = $null
 $lastSig = ''; $lastWriteTick = 0
@@ -303,27 +402,51 @@ while ($true) {
           $webNextTry = (Get-Date).AddSeconds(2).Ticks
           $w = $null
           try { $w = Get-WebNow } catch { $w = $null }
+          $pk = 0.0
+          if ($peakReady) { try { $pk = [WebAudio]::BrowserPeak() } catch { $pk = 0.0 } }
+          $webPeak = $pk
           if ($null -ne $w) {
-            # 页面上的时间不往前走 = 暂停了（网页播放器不告诉我们播放状态）
-            if ($w.pos -ge 0) {
-              if ($webPrevPos -ge 0 -and [math]::Abs($w.pos - $webPrevPos) -lt 0.6 -and $w.title -eq $webPrevTitle) {
-                $webStill++
-              } else { $webStill = 0 }
-              $webPrevPos = $w.pos
-              $webPrevTitle = $w.title
-            } else { $webStill = 0 }
+            $wt = [string]$w.title
+            $wpos = [double]$w.pos
+            $wmin = [bool]$w.min
+            $tickNow = [Environment]::TickCount
+            # 页面时间变了 = 页面还在刷新，这时的位置可以当真；页面最小化时时间会冻住，只能靠时钟走
+            $cmp = $wt + '|' + [string]$wpos + '|' + [string]$wmin
+            if ($cmp -ne $webPageMark) {
+              if ($wt -ne $webPageTitle) {
+                # 换歌：位置在开头附近就采信，否则从 0 起
+                if ($wpos -ge 0 -and $wpos -le 8) { $webCur = $wpos + 0.5 } else { $webCur = 0.5 }
+              } elseif (-not $wmin -and $wpos -ge 0 -and [math]::Abs($wpos - $webCur) -gt 1.2) {
+                # 同一首歌、窗口正常显示、页面时间确实跳了：拿它校准一次
+                $webCur = $wpos + 0.5
+              }
+              $webTick = $tickNow
+              $webPageMark = $cmp
+              $webPageTitle = $wt
+            }
             $webLast = $w
             $webSeen = Get-Date
           } elseif ($webLast -ne $null -and ((Get-Date) - $webSeen).TotalSeconds -gt 25) {
-            $webLast = $null; $webSeen = $null; $webStill = 0; $webPrevPos = -1.0
+            $webLast = $null; $webSeen = $null
+            $webPageMark = ''; $webPageTitle = ''; $webCur = 0.0; $webTick = 0
           }
         }
         if ($webLast -ne $null) {
+          $tickNow2 = [Environment]::TickCount
+          # 出声 = 在播；没声 = 暂停（网页播放器不告诉系统播放状态，用音频电平代替）
+          $webPlaying = ($webPeak -gt 0.0008)
+          if ($webTick -gt 0) {
+            $dtSec = ($tickNow2 - $webTick) / 1000.0
+            if ($dtSec -lt 0 -or $dtSec -gt 5) { $dtSec = 0 }
+            if ($webPlaying) { $webCur = $webCur + $dtSec }
+          }
+          $webTick = $tickNow2
           $title = [string]$webLast.title
           $artist = [string]$webLast.artist
           $durS = [double]$webLast.dur
-          if ([double]$webLast.pos -ge 0) { $posS = [double]$webLast.pos }
-          if ($webStill -ge 2) { $status = 'Paused' } else { $status = 'Playing' }
+          if ($durS -gt 0 -and $webCur -gt $durS) { $webCur = $durS }
+          $posS = $webCur
+          if ($webPlaying) { $status = 'Playing' } else { $status = 'Paused' }
           $srcId = 'web:' + [string]$webLast.site
         }
       }
